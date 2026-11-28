@@ -16,8 +16,11 @@
 #include "std_msgs/UInt32.h"
 #include "sensor_msgs/Imu.h"
 #include "rtcm_msgs/Message.h"
+#include "xbot_msgs/GNSSInfo.h"
 #include <nmeaparse/nmea.h>
 #include "GeographicLib/DMS.hpp"
+#include "GeographicLib/Geocentric.hpp"
+#include "GeographicLib/Constants.hpp"
 #include <boost/algorithm/string.hpp>
 #include "nmea_msgs/Sentence.h"
 #include <boost/date_time/posix_time/posix_time.hpp>
@@ -55,6 +58,95 @@ static std::map<std::string, ros::Time> g_rtcm_last_stamp;
 ros::Time g_last_rtcm(0.0);
 
 uint8_t radio_log_levels = 0;
+
+ros::Publisher gnss_info_pub;
+
+struct RtcM1005State {
+    uint32_t  station_id  = 0;
+    double    base_lat    = 0.0;
+    double    base_lon    = 0.0;
+    double    base_height = 0.0;
+    ros::Time received_at;
+} g_rtcm1005;
+
+// ── RTCM 1005 parser (RTCM 3.2/3.3 Stationary ARP) ─────────────────────────
+// Payload layout (bits, after 12-bit message type):
+//   12 bits  Station ID
+//   6  bits  ITRF realisation year
+//   4  bits  (reserved)
+//   38 bits  Antenna Ref X  (ECEF, signed, 0.0001 m)
+//   2  bits  (reserved)
+//   38 bits  Antenna Ref Y  (ECEF, signed, 0.0001 m)
+//   2  bits  (reserved)
+//   38 bits  Antenna Ref Z  (ECEF, signed, 0.0001 m)
+// Total: 12 + 152 = 164 bits = 20.5 bytes (frame payload = 23 bytes with crc)
+static void parse_rtcm1005(const rtcm_msgs::Message& rtcm) {
+    const std::vector<uint8_t>& data = rtcm.message;
+    if (data.size() < 6)
+        return;
+
+    const uint8_t* p = data.data() + 3;  // skip preamble + length bytes
+
+    // Message type: first 12 bits of payload
+    uint16_t msg_type = (static_cast<uint16_t>(p[0]) << 4) | ((p[1] >> 4) & 0x0Fu);
+    if (msg_type != 1005)
+        return;
+
+    // Bit reader over payload bytes, starting at bit 12.
+    size_t payload_sz = data.size() - 3;
+    int bit_pos = 12;
+    auto read_bits = [&](int nbits) -> uint64_t {
+        uint64_t val = 0;
+        for (int i = 0; i < nbits; i++) {
+            int byte_idx = bit_pos / 8;
+            int bit_idx  = 7 - (bit_pos % 8);
+            if (byte_idx < static_cast<int>(payload_sz))
+                val = (val << 1) | ((p[byte_idx] >> bit_idx) & 1u);
+            bit_pos++;
+        }
+        return val;
+    };
+
+    // Station ID (12 bits)
+    uint32_t station_id = static_cast<uint32_t>(read_bits(12));
+
+    // ITRF realisation year (6 bits) – skip
+    read_bits(6);
+
+    // Reserved (4 bits) – skip
+    read_bits(4);
+
+    // Antenna Ref X/Y/Z (38-bit signed, 0.0001 m resolution)
+    int64_t arp_x = static_cast<int64_t>(read_bits(38));
+    read_bits(2);  // reserved
+    int64_t arp_y = static_cast<int64_t>(read_bits(38));
+    read_bits(2);  // reserved
+    int64_t arp_z = static_cast<int64_t>(read_bits(38));
+
+    // 38-bit sign extend: if bit 37 is set, sign-extend to int64
+    uint64_t sign_bit = 1ULL << 37;
+    if (arp_x & sign_bit) arp_x |= ~0ULL << 38;
+    if (arp_y & sign_bit) arp_y |= ~0ULL << 38;
+    if (arp_z & sign_bit) arp_z |= ~0ULL << 38;
+
+    double xp = arp_x * 0.0001;  // → metres
+    double yp = arp_y * 0.0001;
+    double zp = arp_z * 0.0001;
+
+    // ECEF → WGS84 lat/lon/height
+    const GeographicLib::Geocentric& earth = GeographicLib::Geocentric::WGS84();
+    double lat = 0, lon = 0, height = 0;
+    earth.Reverse(xp, yp, zp, lat, lon, height);
+
+    ROS_INFO_THROTTLE(30, "[driver_gps] RTCM 1005 ECEF X=%.1f Y=%.1f Z=%.1f m, station=%u -> lat=%.6f lon=%.6f h=%.1f",
+                      xp, yp, zp, station_id, lat, lon, height);
+
+    g_rtcm1005.received_at = ros::Time::now();
+    g_rtcm1005.station_id  = station_id;
+    g_rtcm1005.base_lat    = lat;
+    g_rtcm1005.base_lon    = lon;
+    g_rtcm1005.base_height = height;
+}
 
 void generate_nmea(double lat_in, double lon_in) {
     // only send every 10 seconds, this will be more than needed
@@ -128,6 +220,7 @@ void gps_log(std::string text, LogLevel level) {
 void rtcm_received(const rtcm_msgs::Message::ConstPtr &rtcm) {
     g_last_rtcm = rtcm->header.stamp;
     g_rtcm_last_stamp[rtcm->header.frame_id] = rtcm->header.stamp;
+    parse_rtcm1005(*rtcm);
     gpsInterface->send_rtcm(rtcm->message.data(), rtcm->message.size());
 }
 
@@ -219,6 +312,30 @@ void gps_state_received(const GpsInterface::GpsState &state) {
         rtcm_age,state.diff_age);
     // send feedback to VRS
     generate_nmea(state.pos_lat, state.pos_lon);
+
+    // --- Publish GNSSInfo ---
+    static xbot_msgs::GNSSInfo gnss_info;
+    gnss_info.header.seq++;
+    gnss_info.header.frame_id = "gps";
+    gnss_info.header.stamp = ros::Time::now();
+
+    gnss_info.rtcm1005_age_sec = !g_rtcm1005.received_at.isZero()
+        ? (ros::Time::now() - g_rtcm1005.received_at).toSec()
+        : 0.0;
+    gnss_info.base_station_id = g_rtcm1005.station_id;
+    gnss_info.base_lat_deg  = g_rtcm1005.base_lat;
+    gnss_info.base_lon_deg  = g_rtcm1005.base_lon;
+    gnss_info.base_height_m = g_rtcm1005.base_height;
+
+    gnss_info.used_satellites     = state.pubx_used_satelites;
+    gnss_info.tracking_satellites = state.pubx_tracking_satelites;
+    gnss_info.avg_used_snr        = state.pubx_average_used_snr;
+    gnss_info.avg_tracking_snr    = state.pubx_average_tracking_snr;
+
+    gnss_info.rtcm_age_sec  = (ros::Time::now() - g_last_rtcm).toSec();
+    gnss_info.dgnss_age_sec = state.diff_age;
+
+    gnss_info_pub.publish(gnss_info);
 }
 
 void wheel_latency_received(uint32_t wheel_tick_stamp, uint32_t wheel_tick_stamp_ublox,
@@ -365,6 +482,7 @@ int main(int argc, char **argv) {
     pose_pub = paramNh.advertise<geometry_msgs::PoseWithCovariance>("pose", 10);
     xbot_pose_pub = paramNh.advertise<xbot_msgs::AbsolutePose>("xb_pose", 10);
     imu_pub = paramNh.advertise<sensor_msgs::Imu>("imu", 10);
+    gnss_info_pub = paramNh.advertise<xbot_msgs::GNSSInfo>("gnss_info", 10);
 
     ros::ServiceServer set_datum_srv = paramNh.advertiseService("set_datum", setDatum);
 
